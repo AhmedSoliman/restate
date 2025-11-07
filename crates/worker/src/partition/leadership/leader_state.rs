@@ -21,26 +21,30 @@ use futures::future::OptionFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt, stream};
 use metrics::counter;
-use restate_types::logs::Keys;
-use restate_wal_protocol::control::UpsertSchema;
 use tokio_stream::wrappers::{ReceiverStream, WatchStream};
-use tracing::{debug, trace};
+use tracing::{debug, info, trace};
 
 use restate_bifrost::CommitToken;
 use restate_core::network::{Oneshot, Reciprocal};
 use restate_core::{Metadata, MetadataKind, TaskCenter, TaskHandle, TaskId};
-use restate_partition_store::PartitionStore;
+use restate_partition_store::{PartitionDb, PartitionStore};
+use restate_storage_api::vqueue_table::InboxItem;
+use restate_types::clock::UniqueTimestamp;
 use restate_types::identifiers::{
-    InvocationId, LeaderEpoch, PartitionId, PartitionKey, PartitionProcessorRpcRequestId,
-    WithPartitionKey,
+    InvocationId, InvocationUuid, LeaderEpoch, PartitionId, PartitionKey,
+    PartitionProcessorRpcRequestId, WithPartitionKey,
 };
 use restate_types::invocation::client::{InvocationOutput, SubmittedInvocationNotification};
+use restate_types::logs::Keys;
 use restate_types::net::partition_processor::{
     PartitionProcessorRpcError, PartitionProcessorRpcResponse,
 };
 use restate_types::time::MillisSinceEpoch;
-use restate_types::{SemanticRestateVersion, Version, Versioned};
+use restate_types::{SemanticRestateVersion, SharedString, Version, Versioned};
+use restate_vqueues::inbox::{EventDetails, InboxEvent};
+use restate_vqueues::{SchedulerService, VQueues, scheduler};
 use restate_wal_protocol::Command;
+use restate_wal_protocol::control::UpsertSchema;
 use restate_wal_protocol::timer::TimerKeyValue;
 
 use crate::metric_definitions::{PARTITION_HANDLE_LEADER_ACTIONS, USAGE_LEADER_ACTION_COUNT};
@@ -70,6 +74,7 @@ pub struct LeaderState {
     // returns a [`Error:TaskFailed`] error.
     shuffle_task_handle: Option<TaskHandle<anyhow::Result<()>>>,
     pub timer_service: Pin<Box<TimerService>>,
+    scheduler: SchedulerService<PartitionDb>,
     self_proposer: SelfProposer,
 
     awaiting_rpc_actions: HashMap<PartitionProcessorRpcRequestId, RpcReciprocal>,
@@ -95,6 +100,7 @@ impl LeaderState {
         trimmer_task_id: TaskId,
         shuffle_hint_tx: HintSender,
         timer_service: TimerService,
+        scheduler: SchedulerService<PartitionDb>,
         self_proposer: SelfProposer,
         invoker_rx: InvokerStream,
         shuffle_rx: tokio::sync::mpsc::Receiver<shuffle::OutboxTruncation>,
@@ -112,6 +118,7 @@ impl LeaderState {
                 WatchStream::new(m.watch(MetadataKind::Schema))
             }),
             timer_service: Box::pin(timer_service),
+            scheduler,
             self_proposer,
             awaiting_rpc_actions: Default::default(),
             awaiting_rpc_self_propose: Default::default(),
@@ -127,7 +134,11 @@ impl LeaderState {
     ///
     /// Important: The future needs to be cancellation safe since it is polled as a tokio::select
     /// arm!
-    pub async fn run(&mut self, state_machine: &StateMachine) -> Result<Vec<ActionEffect>, Error> {
+    pub async fn run(
+        &mut self,
+        state_machine: &StateMachine,
+        vqueues: VQueues<'_>,
+    ) -> Result<Vec<ActionEffect>, Error> {
         let timer_stream = std::pin::pin!(stream::unfold(
             &mut self.timer_service,
             |timer_service| async {
@@ -135,6 +146,14 @@ impl LeaderState {
                 Some((ActionEffect::Timer(timer_value), timer_service))
             }
         ));
+
+        // todo(asoli): consider adding the scheduler pick_next() directly to the tokio::select!
+        // if we have problems with latency
+        let scheduler_stream =
+            std::pin::pin!(stream::unfold(&mut self.scheduler, |scheduler| async {
+                let assignment = scheduler.schedule_next(vqueues).await;
+                Some((ActionEffect::Scheduler(assignment), scheduler))
+            }));
 
         let schema_stream = (&mut self.schema_stream).filter_map(|_| {
             // only upsert schema iff version is newer than current version
@@ -173,6 +192,7 @@ impl LeaderState {
             (&mut self.awaiting_rpc_self_propose).map(|_| ActionEffect::AwaitingRpcSelfProposeDone);
 
         let all_streams = futures::stream_select!(
+            scheduler_stream,
             invoker_stream,
             shuffle_stream,
             timer_stream,
@@ -261,9 +281,68 @@ impl LeaderState {
     pub async fn handle_action_effects(
         &mut self,
         action_effects: impl IntoIterator<Item = ActionEffect>,
+        invoker_tx: &mut impl restate_invoker_api::InvokerHandle<InvokerStorageReader<PartitionStore>>,
     ) -> Result<(), Error> {
         for effect in action_effects {
             match effect {
+                ActionEffect::Scheduler(decision) => {
+                    // if it's already running, we simply need to ship to the invoker.
+                    let decision = decision?;
+                    match decision.action {
+                        scheduler::Action::MoveToRunning => {
+                            let assignment = decision.assignment;
+                            self.self_proposer
+                                .propose(
+                                    assignment.qid.partition_key,
+                                    Command::VQWaitingToRunning(
+                                        restate_wal_protocol::vqueues::Cards::new(
+                                            &assignment.qid,
+                                            assignment.items.iter().map(|i| &i.card),
+                                        ),
+                                    ),
+                                )
+                                .await?;
+                        }
+                        scheduler::Action::Yield => {
+                            let assignment = decision.assignment;
+                            self.self_proposer
+                                .propose(
+                                    assignment.qid.partition_key,
+                                    Command::VQYieldRunning(
+                                        restate_wal_protocol::vqueues::Cards::new(
+                                            &assignment.qid,
+                                            assignment.items.iter().map(|i| &i.card),
+                                        ),
+                                    ),
+                                )
+                                .await?;
+                        }
+                        scheduler::Action::ResumeAlreadyRunning => {
+                            let assignment = decision.assignment;
+                            for item in assignment.items {
+                                // only invocations are currently supported
+                                assert!(
+                                    item.card.kind
+                                        == restate_storage_api::vqueue_table::EntryKind::Invocation
+                                );
+                                let inv_id = InvocationId::from_parts(
+                                    assignment.qid.partition_key,
+                                    InvocationUuid::from_slice(item.card.id.as_bytes()).unwrap(),
+                                );
+                                tracing::info!("imagine if we sending {inv_id} to the invoker");
+                                invoker_tx
+                                    .run(
+                                        self.partition_id,
+                                        self.leader_epoch,
+                                        inv_id,
+                                        SharedString::from_borrowed("Counter"),
+                                        SharedString::from_borrowed("add"),
+                                    )
+                                    .map_err(Error::Invoker)?;
+                            }
+                        }
+                    }
+                }
                 ActionEffect::PartitionMaintenance(partition_durability) => {
                     // based on configuration, whether to consider partition-local durability in
                     // the replica-set as a sufficient source of durability, or only snapshots.
@@ -392,6 +471,7 @@ impl LeaderState {
         &mut self,
         invoker_tx: &mut impl restate_invoker_api::InvokerHandle<InvokerStorageReader<PartitionStore>>,
         actions: impl Iterator<Item = Action>,
+        vqueues: VQueues<'_>,
     ) -> Result<(), Error> {
         for action in actions {
             let action_name = action.name();
@@ -406,7 +486,7 @@ impl LeaderState {
             )
             .increment(1);
 
-            self.handle_action(action, invoker_tx)?;
+            self.handle_action(action, invoker_tx, vqueues)?;
         }
 
         Ok(())
@@ -416,6 +496,7 @@ impl LeaderState {
         &mut self,
         action: Action,
         invoker_tx: &mut impl restate_invoker_api::InvokerHandle<InvokerStorageReader<PartitionStore>>,
+        vqueues: VQueues<'_>,
     ) -> Result<(), Error> {
         let partition_leader_epoch = (self.partition_id, self.leader_epoch);
         match action {
@@ -588,6 +669,39 @@ impl LeaderState {
                     )));
                 }
             }
+            // todo: add actions for:
+            // - confirm start (started) so that we can ship the invoke to invoker
+            //   and to remove the item from the tracked unconfirmed assignments.
+            Action::VQMetaUpdated { qid, at } => {
+                self.scheduler.notify_changed_meta(vqueues, &qid, at);
+            }
+            Action::VQInboxEvent(inbox_event) => {
+                self.handle_vqueue_inbox_event(inbox_event, vqueues)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn handle_vqueue_inbox_event(
+        &mut self,
+        event: InboxEvent<InboxItem>,
+        vqueues: VQueues<'_>,
+    ) -> Result<(), Error> {
+        // we need to ship the invocation to the invoker if the run attempt was
+        // permitted.
+        self.scheduler
+            .on_inbox_event(vqueues, &event)
+            .map_err(Error::Storage)?;
+
+        if let EventDetails::RunAttemptPermitted(item) = event.details {
+            // Only invocations are currently supported
+            assert!(item.card.kind == restate_storage_api::vqueue_table::EntryKind::Invocation);
+            let inv_id = InvocationId::from_parts(
+                event.qid.partition_key,
+                InvocationUuid::from_slice(item.card.id.as_bytes()).unwrap(),
+            );
+            tracing::info!("[live] imagine if we sending {inv_id} to the invoker");
         }
 
         Ok(())

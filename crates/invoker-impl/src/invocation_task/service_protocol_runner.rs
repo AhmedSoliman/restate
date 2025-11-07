@@ -32,7 +32,7 @@ use restate_service_protocol::message::{
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
 use restate_types::errors::InvocationError;
 use restate_types::identifiers::{EntryIndex, InvocationId};
-use restate_types::invocation::ServiceInvocationSpanContext;
+use restate_types::invocation::{InvocationTarget, ServiceInvocationSpanContext};
 use restate_types::journal::EntryType;
 use restate_types::journal::raw::RawEntryCodec;
 use restate_types::journal_v2;
@@ -97,6 +97,7 @@ where
 
     pub async fn run<JournalStream, StateIter>(
         mut self,
+        invocation_target: &InvocationTarget,
         journal_metadata: JournalMetadata,
         deployment: Deployment,
         journal_stream: JournalStream,
@@ -120,8 +121,8 @@ where
 
         let path: PathAndQuery = format!(
             "/invoke/{}/{}",
-            self.invocation_task.invocation_target.service_name(),
-            self.invocation_task.invocation_target.handler_name()
+            invocation_target.service_name(),
+            invocation_target.handler_name()
         )
         .try_into()
         .expect("must be able to build a valid invocation path");
@@ -151,6 +152,7 @@ where
 
         crate::shortcircuit!(
             self.write_start(
+                invocation_target,
                 &mut http_stream_tx,
                 journal_size,
                 state_iter,
@@ -178,6 +180,7 @@ where
             trace!("Protocol is in bidi stream mode, will now start the send/receive loop");
             crate::shortcircuit!(
                 self.bidi_stream_loop(
+                    invocation_target,
                     &service_invocation_span_context,
                     http_stream_tx,
                     &mut http_stream_rx,
@@ -194,7 +197,11 @@ where
         // We don't have the invoker_rx, so we simply consume the response
         trace!("Sender side of the request has been dropped, now processing the response");
         let result = self
-            .response_stream_loop(&service_invocation_span_context, &mut http_stream_rx)
+            .response_stream_loop(
+                invocation_target,
+                &service_invocation_span_context,
+                &mut http_stream_rx,
+            )
             .await;
 
         // Sanity check of the stream decoder
@@ -348,6 +355,7 @@ where
     /// This loop concurrently reads the http response stream and journal completions from the invoker.
     async fn bidi_stream_loop(
         &mut self,
+        invocation_target: &InvocationTarget,
         parent_span_context: &ServiceInvocationSpanContext,
         mut http_stream_tx: InvokerRequestStreamSender,
         http_stream_rx: &mut ResponseStream,
@@ -381,7 +389,7 @@ where
                             return TerminalLoopState::Failed(InvokerError::Sdk(SdkInvocationError::unknown()));
                         }
                         Some(ResponseChunk::Parts(parts)) => crate::shortcircuit!(self.handle_response_headers(parts)),
-                        Some(ResponseChunk::Data(buf)) => crate::shortcircuit!(self.handle_read(parent_span_context, buf)),
+                        Some(ResponseChunk::Data(buf)) => crate::shortcircuit!(self.handle_read(invocation_target, parent_span_context, buf)),
                     }
                 },
                 _ = tokio::time::sleep(self.invocation_task.inactivity_timeout) => {
@@ -396,6 +404,7 @@ where
 
     async fn response_stream_loop(
         &mut self,
+        invocation_target: &InvocationTarget,
         parent_span_context: &ServiceInvocationSpanContext,
         http_stream_rx: &mut ResponseStream,
     ) -> TerminalLoopState<()> {
@@ -407,7 +416,7 @@ where
                             return TerminalLoopState::Failed(InvokerError::Sdk(SdkInvocationError::unknown()));
                         }
                         Some(ResponseChunk::Parts(parts)) => crate::shortcircuit!(self.handle_response_headers(parts)),
-                        Some(ResponseChunk::Data(buf)) => crate::shortcircuit!(self.handle_read(parent_span_context, buf)),
+                        Some(ResponseChunk::Data(buf)) => crate::shortcircuit!(self.handle_read(invocation_target, parent_span_context, buf)),
                     }
                 },
                 _ = tokio::time::sleep(self.invocation_task.abort_timeout) => {
@@ -422,6 +431,7 @@ where
 
     async fn write_start<I: Iterator<Item = (Bytes, Bytes)>>(
         &mut self,
+        invocation_target: &InvocationTarget,
         http_stream_tx: &mut InvokerRequestStreamSender,
         journal_size: u32,
         state_entries: EagerState<I>,
@@ -436,10 +446,7 @@ where
             ProtocolMessage::new_start_message(
                 Bytes::copy_from_slice(&self.invocation_task.invocation_id.to_bytes()),
                 self.invocation_task.invocation_id.to_string(),
-                self.invocation_task
-                    .invocation_target
-                    .key()
-                    .map(|bs| bs.as_bytes().clone()),
+                invocation_target.key().map(|bs| bs.as_bytes().clone()),
                 journal_size,
                 is_partial,
                 state_entries,
@@ -523,13 +530,19 @@ where
 
     fn handle_read(
         &mut self,
+        invocation_target: &InvocationTarget,
         parent_span_context: &ServiceInvocationSpanContext,
         buf: Bytes,
     ) -> TerminalLoopState<()> {
         self.decoder.push(buf);
 
         while let Some((frame_header, frame)) = crate::shortcircuit!(self.decoder.consume_next()) {
-            crate::shortcircuit!(self.handle_message(parent_span_context, frame_header, frame));
+            crate::shortcircuit!(self.handle_message(
+                invocation_target,
+                parent_span_context,
+                frame_header,
+                frame
+            ));
         }
 
         TerminalLoopState::Continue(())
@@ -537,6 +550,7 @@ where
 
     fn handle_message(
         &mut self,
+        invocation_target: &InvocationTarget,
         parent_span_context: &ServiceInvocationSpanContext,
         mh: MessageHeader,
         message: ProtocolMessage,
@@ -591,11 +605,7 @@ where
                 let enriched_entry = crate::shortcircuit!(
                     self.invocation_task
                         .entry_enricher
-                        .enrich_entry(
-                            entry,
-                            &self.invocation_task.invocation_target,
-                            parent_span_context
-                        )
+                        .enrich_entry(entry, invocation_target, parent_span_context)
                         .map_err(|e| InvokerError::EntryEnrichment(
                             self.next_journal_index,
                             entry_type,

@@ -10,7 +10,10 @@
 
 use restate_errors::NotRunningError;
 use restate_invoker_api::{Effect, InvocationStatusReport, InvokeInputJournal, StatusHandle};
-use restate_types::identifiers::{InvocationId, PartitionKey, PartitionLeaderEpoch};
+use restate_types::SharedString;
+use restate_types::identifiers::{
+    InvocationId, LeaderEpoch, PartitionId, PartitionKey, PartitionLeaderEpoch,
+};
 use restate_types::invocation::{InvocationEpoch, InvocationTarget};
 use restate_types::journal::Completion;
 use restate_types::journal_v2::CommandIndex;
@@ -30,8 +33,18 @@ pub(crate) struct InvokeCommand {
 }
 
 #[derive(Debug)]
+pub(crate) struct RunCommand {
+    pub(super) partition_id: PartitionId,
+    pub(super) leader_epoch: LeaderEpoch,
+    pub(super) invocation_id: InvocationId,
+    pub(super) service_name: SharedString,
+    pub(super) handler_name: SharedString,
+}
+
+#[derive(Debug)]
 pub(crate) enum InputCommand<SR> {
     Invoke(Box<InvokeCommand>),
+    Run(RunCommand),
     // TODO remove this when we remove journal v1
     // Journal V1 doesn't support epochs nor trim and restart
     Completion {
@@ -111,6 +124,25 @@ impl<SR: Send> restate_invoker_api::InvokerHandle<SR> for InvokerHandle<SR> {
                 invocation_target,
                 journal,
             })))
+            .map_err(|_| NotRunningError)
+    }
+
+    fn run(
+        &mut self,
+        partition_id: PartitionId,
+        leader_epoch: LeaderEpoch,
+        invocation_id: InvocationId,
+        service_name: SharedString,
+        handler_name: SharedString,
+    ) -> Result<(), NotRunningError> {
+        self.input
+            .send(InputCommand::Run(RunCommand {
+                partition_id,
+                leader_epoch,
+                invocation_id,
+                service_name,
+                handler_name,
+            }))
             .map_err(|_| NotRunningError)
     }
 

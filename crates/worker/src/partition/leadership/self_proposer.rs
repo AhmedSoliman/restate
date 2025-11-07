@@ -66,6 +66,54 @@ impl SelfProposer {
         let _ = self.bifrost_appender.sender().forget_preference().await;
     }
 
+    pub async fn propose_many(
+        &mut self,
+        cmds: impl Iterator<Item = (PartitionKey, Command)> + ExactSizeIterator,
+    ) -> Result<(), Error> {
+        // allocate a sequence number range for the batch
+        let leader_epoch = self.epoch_sequence_number.leader_epoch;
+
+        let start_seq = self.epoch_sequence_number.sequence_number;
+        let end_seq = start_seq + cmds.len() as u64;
+
+        let envelopes =
+            // cmds.zip(start_seq..=end_seq)
+            cmds.enumerate()
+                .map(|(idx, (partition_key, cmd))| {
+                    let esn = EpochSequenceNumber {
+                        leader_epoch,
+                        sequence_number: start_seq + 1 + idx as u64,
+                    };
+                    let header = Header {
+                        dest: Destination::Processor {
+                            partition_key,
+                            dedup: Some(DedupInformation::self_proposal(esn)),
+                        },
+                        source: Source::Processor {
+                            partition_id: None,
+                            partition_key: Some(partition_key),
+                            leader_epoch,
+                        },
+                    };
+                    Arc::new(Envelope::new(header, cmd))
+                });
+
+        // Only blocks if background append is pushing back (queue full)
+        self.bifrost_appender
+            .sender()
+            .enqueue_many(envelopes)
+            .await
+            .map_err(|_| Error::SelfProposer)?;
+
+        // update the sequence number range for the next batch
+        self.epoch_sequence_number = EpochSequenceNumber {
+            leader_epoch,
+            sequence_number: end_seq,
+        };
+
+        Ok(())
+    }
+
     pub async fn propose(
         &mut self,
         partition_key: PartitionKey,

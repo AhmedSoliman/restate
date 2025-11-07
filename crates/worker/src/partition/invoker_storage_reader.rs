@@ -70,12 +70,18 @@ where
     type StateIter = IntoIter<(Bytes, Bytes)>;
     type Error = InvokerStorageReaderError;
 
+    async fn get_invocation_status(
+        &mut self,
+        invocation_id: &InvocationId,
+    ) -> Result<InvocationStatus, Self::Error> {
+        Ok(self.txn.get_invocation_status(invocation_id).await?)
+    }
+
     async fn read_journal(
         &mut self,
         invocation_id: &InvocationId,
+        invocation_status: &InvocationStatus,
     ) -> Result<Option<(JournalMetadata, Self::JournalStream)>, Self::Error> {
-        let invocation_status = self.txn.get_invocation_status(invocation_id).await?;
-
         let random_seed = invocation_status
             .get_random_seed()
             .unwrap_or_else(|| invocation_id.to_random_seed());
@@ -106,8 +112,8 @@ where
 
                 let journal_metadata = JournalMetadata::new(
                     invoked_status.journal_metadata.length,
-                    invoked_status.journal_metadata.span_context,
-                    invoked_status.pinned_deployment,
+                    invoked_status.journal_metadata.span_context.clone(),
+                    invoked_status.pinned_deployment.clone(),
                     invoked_status.current_invocation_epoch,
                     invoked_status.timestamps.modification_time(),
                     random_seed,
@@ -119,8 +125,8 @@ where
                     JournalMetadata::new(
                         // Use entries len here, because we might be filtering out events
                         invoked_status.journal_metadata.length,
-                        invoked_status.journal_metadata.span_context,
-                        invoked_status.pinned_deployment,
+                        invoked_status.journal_metadata.span_context.clone(),
+                        invoked_status.pinned_deployment.clone(),
                         invoked_status.current_invocation_epoch,
                         invoked_status.timestamps.modification_time(),
                         random_seed,

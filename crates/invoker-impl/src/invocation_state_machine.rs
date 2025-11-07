@@ -22,7 +22,7 @@ use tokio::task::AbortHandle;
 /// Component encapsulating the business logic of the invocation state machine
 #[derive(Debug)]
 pub(super) struct InvocationStateMachine {
-    pub(super) invocation_target: InvocationTarget,
+    // pub(super) invocation_target: InvocationTarget,
     pub(super) invocation_epoch: InvocationEpoch,
     pub(super) last_transient_error_event: Option<TransientErrorEvent>,
     invocation_state: AttemptState,
@@ -172,14 +172,14 @@ struct RetryPolicyState {
 
 impl InvocationStateMachine {
     pub(super) fn create(
-        invocation_target: InvocationTarget,
-        invocation_epoch: InvocationEpoch,
+        // invocation_target: InvocationTarget,
+        // invocation_epoch: InvocationEpoch,
         retry_iter: retries::RetryIter<'static>,
         on_max_attempts: OnMaxAttempts,
     ) -> InvocationStateMachine {
         Self {
-            invocation_target,
-            invocation_epoch,
+            // invocation_target,
+            invocation_epoch: 0,
             last_transient_error_event: None,
             invocation_state: AttemptState::New,
             retry_policy_state: RetryPolicyState {
@@ -218,31 +218,31 @@ impl InvocationStateMachine {
         }
     }
 
-    pub(super) fn update_retry_policy_if_needed(
-        &mut self,
-        selected_deployment_id: DeploymentId,
-        target_resolver: &impl InvocationTargetResolver,
-    ) {
-        if self
-            .retry_policy_state
-            .selected_from_deployment_id
-            .is_some_and(|dp| dp == selected_deployment_id)
-        {
-            // No need to update, the retry is on the same deployment as before
-            return;
-        }
-
-        let (retry_iter, on_max_attempts) = target_resolver.resolve_invocation_retry_policy(
-            Some(&selected_deployment_id),
-            self.invocation_target.service_name(),
-            self.invocation_target.handler_name(),
-        );
-        self.retry_policy_state = RetryPolicyState {
-            selected_from_deployment_id: Some(selected_deployment_id),
-            retry_iter,
-            on_max_attempts,
-        }
-    }
+    // pub(super) fn update_retry_policy_if_needed(
+    //     &mut self,
+    //     selected_deployment_id: DeploymentId,
+    //     target_resolver: &impl InvocationTargetResolver,
+    // ) {
+    //     if self
+    //         .retry_policy_state
+    //         .selected_from_deployment_id
+    //         .is_some_and(|dp| dp == selected_deployment_id)
+    //     {
+    //         // No need to update, the retry is on the same deployment as before
+    //         return;
+    //     }
+    //
+    //     let (retry_iter, on_max_attempts) = target_resolver.resolve_invocation_retry_policy(
+    //         Some(&selected_deployment_id),
+    //         self.invocation_target.service_name(),
+    //         self.invocation_target.handler_name(),
+    //     );
+    //     self.retry_policy_state = RetryPolicyState {
+    //         selected_from_deployment_id: Some(selected_deployment_id),
+    //         retry_iter,
+    //         on_max_attempts,
+    //     }
+    // }
 
     pub(super) fn notify_pinned_deployment(
         &mut self,

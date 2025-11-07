@@ -142,8 +142,8 @@ pub(super) struct InvocationTask<IR, EE, DMR> {
     // Connection params
     partition: PartitionLeaderEpoch,
     invocation_id: InvocationId,
-    invocation_epoch: InvocationEpoch,
-    invocation_target: InvocationTarget,
+    // invocation_epoch: InvocationEpoch,
+    // invocation_target: InvocationTarget,
     inactivity_timeout: Duration,
     abort_timeout: Duration,
     disable_eager_state: bool,
@@ -205,8 +205,8 @@ where
         client: ServiceClient,
         partition: PartitionLeaderEpoch,
         invocation_id: InvocationId,
-        invocation_epoch: InvocationEpoch,
-        invocation_target: InvocationTarget,
+        // invocation_epoch: InvocationEpoch,
+        // invocation_target: InvocationTarget,
         default_inactivity_timeout: Duration,
         default_abort_timeout: Duration,
         disable_eager_state: bool,
@@ -224,8 +224,8 @@ where
             client,
             partition,
             invocation_id,
-            invocation_epoch,
-            invocation_target,
+            // invocation_epoch,
+            // invocation_target,
             inactivity_timeout: default_inactivity_timeout,
             abort_timeout: default_abort_timeout,
             disable_eager_state,
@@ -242,18 +242,18 @@ where
     }
 
     /// Loop opening the request to deployment and consuming the stream
-    #[instrument(
-        level = "debug",
-        name = "invoker_invocation_task",
-        fields(
-            rpc.system = "restate",
-            rpc.service = %self.invocation_target.service_name(),
-            restate.invocation.id = %self.invocation_id,
-            restate.invocation.target = %self.invocation_target,
-            otel.name = "invocation-task: run",
-        ),
-        skip_all,
-    )]
+    // #[instrument(
+    //     level = "debug",
+    //     name = "invoker_invocation_task",
+    //     fields(
+    //         rpc.system = "restate",
+    //         rpc.service = %self.invocation_target.service_name(),
+    //         restate.invocation.id = %self.invocation_id,
+    //         restate.invocation.target = %self.invocation_target,
+    //         otel.name = "invocation-task: run",
+    //     ),
+    //     skip_all,
+    // )]
     pub async fn run(mut self, input_journal: InvokeInputJournal) {
         let start = Instant::now();
         // Execute the task
@@ -280,11 +280,17 @@ where
         input_journal: InvokeInputJournal,
     ) -> TerminalLoopState<()> {
         let mut txn = self.invocation_reader.transaction();
+        let invocation_status = shortcircuit!(
+            txn.get_invocation_status(&self.invocation_id)
+                .await
+                .map_err(|e| InvokerError::JournalReader(e.into()))
+        );
+
         // Resolve journal and its metadata
         let (journal_metadata, journal_stream) = match input_journal {
             InvokeInputJournal::NoCachedJournal => {
                 let (journal_meta, journal_stream) = shortcircuit!(
-                    txn.read_journal(&self.invocation_id)
+                    txn.read_journal(&self.invocation_id, &invocation_status)
                         .await
                         .map_err(|e| InvokerError::JournalReader(e.into()))
                         .and_then(|opt| opt.ok_or_else(|| InvokerError::NotInvoked))
@@ -297,12 +303,13 @@ where
             ),
         };
 
-        if self.invocation_epoch != journal_metadata.invocation_epoch {
-            shortcircuit!(Err(InvokerError::StaleJournalRead {
-                actual: journal_metadata.invocation_epoch,
-                expected: self.invocation_epoch
-            }));
-        }
+        // if self.invocation_epoch != journal_metadata.invocation_epoch {
+        //     shortcircuit!(Err(InvokerError::StaleJournalRead {
+        //         actual: journal_metadata.invocation_epoch,
+        //         expected: self.invocation_epoch
+        //     }));
+        // }
+        let invocation_target = invocation_status.invocation_target().unwrap();
 
         // Resolve the deployment metadata
         let schemas = self.schemas.live_load();
@@ -339,9 +346,7 @@ where
                 // of the registered service.
                 let deployment = shortcircuit!(
                     schemas
-                        .resolve_latest_deployment_for_service(
-                            self.invocation_target.service_name()
-                        )
+                        .resolve_latest_deployment_for_service(invocation_target.service_name())
                         .ok_or(InvokerError::NoDeploymentForService)
                 );
 
@@ -365,8 +370,8 @@ where
         let invocation_attempt_options = schemas
             .resolve_invocation_attempt_options(
                 &deployment.id,
-                self.invocation_target.service_name(),
-                self.invocation_target.handler_name(),
+                invocation_target.service_name(),
+                invocation_target.handler_name(),
             )
             .unwrap_or_default();
 
@@ -379,8 +384,7 @@ where
         }
 
         // Read eager state, if needed
-        let state_iter = if let Some(keyed_service_id) =
-            self.invocation_target.as_keyed_service_id()
+        let state_iter = if let Some(keyed_service_id) = invocation_target.as_keyed_service_id()
             && invocation_attempt_options.enable_lazy_state != Some(true)
             && !self.disable_eager_state
         {
@@ -408,7 +412,13 @@ where
             let service_protocol_runner =
                 ServiceProtocolRunner::new(self, chosen_service_protocol_version);
             service_protocol_runner
-                .run(journal_metadata, deployment, journal_stream, state_iter)
+                .run(
+                    invocation_target,
+                    journal_metadata,
+                    deployment,
+                    journal_stream,
+                    state_iter,
+                )
                 .await
         } else {
             // Protocol runner for service protocol v4+
@@ -417,7 +427,13 @@ where
                 chosen_service_protocol_version,
             );
             service_protocol_runner
-                .run(journal_metadata, deployment, journal_stream, state_iter)
+                .run(
+                    invocation_target,
+                    journal_metadata,
+                    deployment,
+                    journal_stream,
+                    state_iter,
+                )
                 .await
         }
     }
@@ -428,7 +444,7 @@ impl<IR, EE, DMR> InvocationTask<IR, EE, DMR> {
         let _ = self.invoker_tx.send(InvocationTaskOutput {
             partition: self.partition,
             invocation_id: self.invocation_id,
-            invocation_epoch: self.invocation_epoch,
+            invocation_epoch: 0,
             inner: invocation_task_output_inner,
         });
     }

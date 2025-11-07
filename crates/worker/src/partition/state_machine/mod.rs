@@ -58,7 +58,11 @@ use restate_storage_api::service_status_table::{
 use restate_storage_api::state_table::{ReadStateTable, WriteStateTable};
 use restate_storage_api::timer_table::TimerKey;
 use restate_storage_api::timer_table::{Timer, WriteTimerTable};
+use restate_storage_api::vqueue_table;
+use restate_storage_api::vqueue_table::{EntryCard, ReadVQueueTable, VisibleAt, WriteVQueueTable};
 use restate_tracing_instrumentation as instrumentation;
+use restate_types::clock::UniqueTimestamp;
+use restate_types::config::Configuration;
 use restate_types::errors::{
     ALREADY_COMPLETED_INVOCATION_ERROR, CANCELED_INVOCATION_ERROR, GenericError,
     InvocationErrorCode, KILLED_INVOCATION_ERROR, NOT_FOUND_INVOCATION_ERROR,
@@ -103,8 +107,10 @@ use restate_types::service_protocol::ServiceProtocolVersion;
 use restate_types::state_mut::ExternalStateMutation;
 use restate_types::state_mut::StateMutationVersion;
 use restate_types::time::MillisSinceEpoch;
+use restate_types::vqueue::{QueueInstance, QueueParent, UserPriority, VQueueId};
 use restate_types::{RestateVersion, SemanticRestateVersion};
 use restate_types::{Versioned, journal::*};
+use restate_vqueues::{VQueuesCache, VQueuesInbox};
 use restate_wal_protocol::Command;
 use restate_wal_protocol::timer::TimerKeyDisplay;
 use restate_wal_protocol::timer::TimerKeyValue;
@@ -237,6 +243,7 @@ pub(crate) struct StateMachineApplyContext<'a, S> {
     record_created_at: MillisSinceEpoch,
     record_lsn: Lsn,
     action_collector: &'a mut ActionCollector,
+    vqueues_cache: &'a mut VQueuesCache,
     inbox_seq_number: &'a mut MessageIndex,
     outbox_seq_number: &'a mut MessageIndex,
     outbox_head_seq_number: &'a mut Option<MessageIndex>,
@@ -264,6 +271,7 @@ impl StateMachine {
         record_lsn: Lsn,
         transaction: &mut TransactionType,
         action_collector: &mut ActionCollector,
+        vqueues_cache: &mut VQueuesCache,
         is_leader: bool,
     ) -> Result<(), Error> {
         let span = utils::state_machine_apply_command_span(is_leader, &command);
@@ -280,6 +288,7 @@ impl StateMachine {
                 outbox_seq_number: &mut self.outbox_seq_number,
                 outbox_head_seq_number: &mut self.outbox_head_seq_number,
                 min_restate_version: &mut self.min_restate_version,
+                vqueues_cache,
                 schema: &mut self.schema,
                 partition_key_range: self.partition_key_range.clone(),
                 experimental_features: &self.experimental_features,
@@ -441,11 +450,75 @@ impl<S> StateMachineApplyContext<'_, S> {
             + WriteInboxTable
             + ReadStateTable
             + WriteStateTable
+            + WriteVQueueTable
+            + ReadVQueueTable
             + journal_table_v2::WriteJournalTable
             + journal_table_v2::ReadJournalTable
             + WriteJournalEventsTable,
     {
         match command {
+            Command::VQWaitingToRunning(cmd) => {
+                // move the entry from inbox and notify the scheduler that it has started
+                // also, ship to invoker.
+                tracing::info!(
+                    "Entry in qid_parent={}, instance={} should be started",
+                    cmd.parent,
+                    cmd.instance
+                );
+                let qid = VQueueId::new(
+                    QueueParent::from_raw(cmd.parent),
+                    cmd.partition_key,
+                    QueueInstance::from_raw(cmd.instance),
+                );
+                let mut inbox = VQueuesInbox::new(
+                    qid,
+                    self.storage,
+                    self.vqueues_cache,
+                    self.is_leader.then_some(self.action_collector),
+                );
+
+                let record_unique_ts =
+                    UniqueTimestamp::from_unix_millis(self.record_created_at).unwrap();
+                for card in cmd.decode_entry_cards() {
+                    if inbox.attempt_to_run(record_unique_ts, card?).await? {
+                        // actually run.
+                        tracing::info!("Imagine if we are RSM transitioning the entry -> running");
+                    }
+                }
+                Ok(())
+            }
+            // perhaps consolidate with the one above.
+            Command::VQYieldRunning(cmd) => {
+                // move the entry from inbox and notify the scheduler that it has started
+                // also, ship to invoker.
+                tracing::info!(
+                    "Entry in qid_parent={}, instance={} should be placed back to the waiting queue",
+                    cmd.parent,
+                    cmd.instance
+                );
+                let qid = VQueueId::new(
+                    QueueParent::from_raw(cmd.parent),
+                    cmd.partition_key,
+                    QueueInstance::from_raw(cmd.instance),
+                );
+                let mut inbox = VQueuesInbox::new(
+                    qid,
+                    self.storage,
+                    self.vqueues_cache,
+                    self.is_leader.then_some(self.action_collector),
+                );
+
+                let record_unique_ts =
+                    UniqueTimestamp::from_unix_millis(self.record_created_at).unwrap();
+                for card in cmd.decode_entry_cards() {
+                    let result = inbox.yield_running(record_unique_ts, card?).await?;
+                    debug_assert!(matches!(
+                        result,
+                        restate_vqueues::inbox::MoveResult::Success
+                    ));
+                }
+                Ok(())
+            }
             Command::UpdatePartitionDurability(_) => {
                 // no-op :-)
                 //
@@ -650,6 +723,8 @@ impl<S> StateMachineApplyContext<'_, S> {
             + WriteTimerTable
             + WriteInboxTable
             + WriteFsmTable
+            + WriteVQueueTable
+            + ReadVQueueTable
             + WriteJournalTable,
     {
         let invocation_id = service_invocation.invocation_id;
@@ -708,8 +783,21 @@ impl<S> StateMachineApplyContext<'_, S> {
             + WriteTimerTable
             + WriteInboxTable
             + WriteFsmTable
+            + WriteVQueueTable
+            + ReadVQueueTable
             + WriteJournalTable,
     {
+        if Configuration::pinned().common.experimental_enable_vqueues {
+            // skips the rest of this logic and jumps straight to vqueues' implementation
+            return self
+                .vqueue_enqueue(
+                    invocation_id,
+                    pre_flight_invocation_metadata,
+                    submit_notification_sink,
+                )
+                .await;
+        }
+
         // A pre-flight invocation has been already deduplicated
 
         // 1. Check if we need to schedule it
@@ -767,6 +855,112 @@ impl<S> StateMachineApplyContext<'_, S> {
             in_flight_invocation_metadata,
             invocation_input,
         )
+    }
+
+    // Uses vqueues, replaces on_pre_flight_invocation
+    async fn vqueue_enqueue(
+        &mut self,
+        invocation_id: InvocationId,
+        metadata: PreFlightInvocationMetadata,
+        submit_notification_sink: Option<SubmitNotificationSink>,
+    ) -> Result<(), Error>
+    where
+        S: IdempotencyTable
+            + WriteInvocationStatusTable
+            + WriteFsmTable
+            + ReadVirtualObjectStatusTable
+            + WriteVirtualObjectStatusTable
+            + WriteTimerTable
+            + WriteInboxTable
+            + WriteFsmTable
+            + WriteVQueueTable
+            + ReadVQueueTable
+            + WriteJournalTable,
+    {
+        // Where is the qid? it should be in service invocation somewhere.
+        let qid = VQueueId::new(
+            // todo(asoli): This is temporary, replace with the real src id.
+            QueueParent::from_raw(1),
+            invocation_id.partition_key(),
+            QueueInstance::Default,
+        );
+        let mut inbox = VQueuesInbox::new(
+            qid,
+            self.storage,
+            self.vqueues_cache,
+            self.is_leader.then_some(self.action_collector),
+        );
+
+        let record_unique_ts = UniqueTimestamp::from_unix_millis(self.record_created_at).unwrap();
+        let visible_at = if let Some(execution_time) = metadata.execution_time {
+            VisibleAt::from_unix_millis(execution_time)
+        } else {
+            VisibleAt::At(record_unique_ts)
+        };
+        inbox
+            .enqueue_new(
+                record_unique_ts,
+                EntryCard::new(
+                    visible_at,
+                    // or from the input invocation metadata
+                    UserPriority::default(),
+                    record_unique_ts,
+                    vqueue_table::EntryKind::Invocation,
+                    vqueue_table::EntryId::from_bytes(invocation_id.invocation_uuid().to_bytes()),
+                ),
+            )
+            .await?;
+
+        // 1. Check if we need to schedule it
+        let invocation_status = if let Some(execution_time) = metadata.execution_time
+            // only schedule the invocation if it's actually in the future
+            && visible_at > record_unique_ts
+        {
+            let span_context = metadata.span_context().clone();
+
+            // this should be removed when scheduler handles future runs. This will avoid
+            // the extra roundtrip to bifrost when the timer is due.
+            self.register_timer(
+                TimerKeyValue::neo_invoke(execution_time, invocation_id),
+                span_context,
+            )?;
+
+            InvocationStatus::Scheduled(ScheduledInvocation::from_pre_flight_invocation_metadata(
+                metadata,
+                self.record_created_at,
+            ))
+        } else {
+            InvocationStatus::Inboxed(InboxedInvocation::from_pre_flight_invocation_metadata(
+                metadata,
+                // todo: what do we do with this sequence number?
+                1,
+                self.record_created_at,
+            ))
+        };
+
+        self.storage
+            .put_invocation_status(&invocation_id, &invocation_status)
+            .map_err(Error::Storage)?;
+
+        // Invocation was scheduled, send back the ingress attach notification and return
+        // Notify the ingress, if needed, of the chosen invocation_id
+        if self.is_leader
+            && let Some(SubmitNotificationSink::Ingress { request_id }) = submit_notification_sink
+        {
+            let execution_time = invocation_status.execution_time();
+            debug!(
+                "Sending ingress attach invocation for {invocation_id}, will run at: {execution_time:?}"
+            );
+
+            self.action_collector
+                .push(Action::IngressSubmitNotification {
+                    request_id,
+                    execution_time,
+                    is_new_invocation: true,
+                });
+        }
+
+        Ok(())
     }
 
     /// Returns the invocation in case the invocation is not a duplicate
@@ -1896,6 +2090,8 @@ impl<S> StateMachineApplyContext<'_, S> {
             + WritePromiseTable
             + ReadStateTable
             + WriteStateTable
+            + WriteVQueueTable
+            + ReadVQueueTable
             + journal_table_v2::WriteJournalTable
             + journal_table_v2::ReadJournalTable
             + WriteJournalEventsTable,

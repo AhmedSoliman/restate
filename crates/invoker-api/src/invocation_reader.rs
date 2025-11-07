@@ -10,6 +10,7 @@
 
 use bytes::Bytes;
 use futures::Stream;
+use restate_storage_api::invocation_status_table::InvocationStatus;
 use restate_types::deployment::PinnedDeployment;
 use restate_types::identifiers::{InvocationId, ServiceId};
 use restate_types::invocation::{InvocationEpoch, ServiceInvocationSpanContext};
@@ -78,6 +79,11 @@ pub trait InvocationReaderTransaction {
     type StateIter: Iterator<Item = (Bytes, Bytes)> + Send + 'static;
     type Error: std::error::Error + Send + Sync + 'static;
 
+    fn get_invocation_status(
+        &mut self,
+        invocation_id: &InvocationId,
+    ) -> impl Future<Output = Result<InvocationStatus, Self::Error>> + Send;
+
     /// Read the journal for the given invocation id.
     ///
     /// The returned journal **MUST** not return events.
@@ -86,6 +92,7 @@ pub trait InvocationReaderTransaction {
     fn read_journal<'a>(
         &'a mut self,
         fid: &'a InvocationId,
+        status: &'a InvocationStatus,
     ) -> impl Future<Output = Result<Option<(JournalMetadata, Self::JournalStream)>, Self::Error>> + Send;
 
     /// Read the state for the given service id.

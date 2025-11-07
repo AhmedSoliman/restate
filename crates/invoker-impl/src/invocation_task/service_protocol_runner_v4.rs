@@ -105,6 +105,7 @@ where
 
     pub async fn run<JournalStream, StateIter>(
         mut self,
+        invocation_target: &InvocationTarget,
         journal_metadata: JournalMetadata,
         deployment: Deployment,
         journal_stream: JournalStream,
@@ -128,8 +129,8 @@ where
 
         let path: PathAndQuery = format!(
             "/invoke/{}/{}",
-            self.invocation_task.invocation_target.service_name(),
-            self.invocation_task.invocation_target.handler_name()
+            invocation_target.service_name(),
+            invocation_target.handler_name()
         )
         .try_into()
         .expect("must be able to build a valid invocation path");
@@ -159,6 +160,7 @@ where
 
         crate::shortcircuit!(
             self.write_start(
+                invocation_target,
                 &mut http_stream_tx,
                 journal_size,
                 state_iter,
@@ -194,6 +196,7 @@ where
             trace!("Protocol is in bidi stream mode, will now start the send/receive loop");
             crate::shortcircuit!(
                 self.bidi_stream_loop(
+                    invocation_target,
                     &service_invocation_span_context,
                     http_stream_tx,
                     &mut decoder_stream
@@ -210,7 +213,11 @@ where
         // We don't have the invoker_rx, so we simply consume the response
         trace!("Sender side of the request has been dropped, now processing the response");
         let result = self
-            .response_stream_loop(&service_invocation_span_context, &mut decoder_stream)
+            .response_stream_loop(
+                invocation_target,
+                &service_invocation_span_context,
+                &mut decoder_stream,
+            )
             .await;
 
         // Sanity check of the stream decoder
@@ -365,6 +372,7 @@ where
     /// This loop concurrently reads the http response stream and journal completions from the invoker.
     async fn bidi_stream_loop<S>(
         &mut self,
+        invocation_target: &InvocationTarget,
         parent_span_context: &ServiceInvocationSpanContext,
         mut http_stream_tx: InvokerRequestStreamSender,
         http_stream_rx: &mut S,
@@ -402,7 +410,7 @@ where
                         }
                         Some(DecoderStreamItem::Parts(parts)) => crate::shortcircuit!(self.handle_response_headers(parts)),
                         Some(DecoderStreamItem::Message(message_header, message)) => {
-                            crate::shortcircuit!(self.handle_message(parent_span_context, message_header, message));
+                            crate::shortcircuit!(self.handle_message(invocation_target, parent_span_context, message_header, message));
                         }
                     }
                 },
@@ -418,6 +426,7 @@ where
 
     async fn response_stream_loop<S>(
         &mut self,
+        invocation_target: &InvocationTarget,
         parent_span_context: &ServiceInvocationSpanContext,
         http_stream_rx: &mut S,
     ) -> TerminalLoopState<()>
@@ -435,7 +444,7 @@ where
                             return TerminalLoopState::Failed(InvokerError::SdkV2(SdkInvocationErrorV2::unknown()));
                         }
                         Some(DecoderStreamItem::Parts(parts)) => crate::shortcircuit!(self.handle_response_headers(parts)),
-                        Some(DecoderStreamItem::Message(message_header, message)) => crate::shortcircuit!(self.handle_message(parent_span_context, message_header, message)),
+                        Some(DecoderStreamItem::Message(message_header, message)) => crate::shortcircuit!(self.handle_message(invocation_target, parent_span_context, message_header, message)),
                     }
                 },
                 _ = tokio::time::sleep(self.invocation_task.abort_timeout) => {
@@ -450,6 +459,7 @@ where
 
     async fn write_start<I: Iterator<Item = (Bytes, Bytes)>>(
         &mut self,
+        invocation_target: &InvocationTarget,
         http_stream_tx: &mut InvokerRequestStreamSender,
         journal_size: u32,
         state_entries: EagerState<I>,
@@ -465,10 +475,7 @@ where
             Message::new_start_message(
                 Bytes::copy_from_slice(&self.invocation_task.invocation_id.to_bytes()),
                 self.invocation_task.invocation_id.to_string(),
-                self.invocation_task
-                    .invocation_target
-                    .key()
-                    .map(|bs| bs.as_bytes().clone()),
+                invocation_target.key().map(|bs| bs.as_bytes().clone()),
                 journal_size,
                 is_partial,
                 state_entries,
@@ -611,6 +618,7 @@ where
 
     fn handle_message(
         &mut self,
+        invocation_target: &InvocationTarget,
         parent_span_context: &ServiceInvocationSpanContext,
         mh: MessageHeader,
         message: Message,
@@ -783,7 +791,7 @@ where
                 crate::shortcircuit!(check_workflow_type(
                     self.command_index,
                     &EntryType::Command(CommandType::CompletePromise),
-                    &self.invocation_task.invocation_target.service_ty(),
+                    &invocation_target.service_ty(),
                 ));
                 self.handle_new_command(mh, RawCommand::new(CommandType::CompletePromise, cmd));
                 TerminalLoopState::Continue(())
@@ -792,7 +800,7 @@ where
                 crate::shortcircuit!(check_workflow_type(
                     self.command_index,
                     &EntryType::Command(CommandType::PeekPromise),
-                    &self.invocation_task.invocation_target.service_ty(),
+                    &invocation_target.service_ty(),
                 ));
                 self.handle_new_command(mh, RawCommand::new(CommandType::PeekPromise, cmd));
                 TerminalLoopState::Continue(())
@@ -801,7 +809,7 @@ where
                 crate::shortcircuit!(check_workflow_type(
                     self.command_index,
                     &EntryType::Command(CommandType::GetPromise),
-                    &self.invocation_task.invocation_target.service_ty(),
+                    &invocation_target.service_ty(),
                 ));
                 self.handle_new_command(mh, RawCommand::new(CommandType::GetPromise, cmd));
                 TerminalLoopState::Continue(())
@@ -810,10 +818,7 @@ where
                 crate::shortcircuit!(can_read_state(
                     self.command_index,
                     &EntryType::Command(CommandType::GetEagerStateKeys),
-                    &self
-                        .invocation_task
-                        .invocation_target
-                        .invocation_target_ty(),
+                    &invocation_target.invocation_target_ty(),
                 ));
                 self.handle_new_command(mh, RawCommand::new(CommandType::GetEagerStateKeys, cmd));
                 TerminalLoopState::Continue(())
@@ -822,10 +827,7 @@ where
                 crate::shortcircuit!(can_read_state(
                     self.command_index,
                     &EntryType::Command(CommandType::GetEagerState),
-                    &self
-                        .invocation_task
-                        .invocation_target
-                        .invocation_target_ty(),
+                    &invocation_target.invocation_target_ty(),
                 ));
                 self.handle_new_command(mh, RawCommand::new(CommandType::GetEagerState, cmd));
                 TerminalLoopState::Continue(())
@@ -834,10 +836,7 @@ where
                 crate::shortcircuit!(can_read_state(
                     self.command_index,
                     &EntryType::Command(CommandType::GetLazyStateKeys),
-                    &self
-                        .invocation_task
-                        .invocation_target
-                        .invocation_target_ty(),
+                    &invocation_target.invocation_target_ty(),
                 ));
                 self.handle_new_command(mh, RawCommand::new(CommandType::GetLazyStateKeys, cmd));
                 TerminalLoopState::Continue(())
@@ -846,10 +845,7 @@ where
                 crate::shortcircuit!(can_write_state(
                     self.command_index,
                     &EntryType::Command(CommandType::ClearAllState),
-                    &self
-                        .invocation_task
-                        .invocation_target
-                        .invocation_target_ty(),
+                    &invocation_target.invocation_target_ty(),
                 ));
                 self.handle_new_command(mh, RawCommand::new(CommandType::ClearAllState, cmd));
                 TerminalLoopState::Continue(())
@@ -858,10 +854,7 @@ where
                 crate::shortcircuit!(can_write_state(
                     self.command_index,
                     &EntryType::Command(CommandType::ClearState),
-                    &self
-                        .invocation_task
-                        .invocation_target
-                        .invocation_target_ty(),
+                    &invocation_target.invocation_target_ty(),
                 ));
                 self.handle_new_command(mh, RawCommand::new(CommandType::ClearState, cmd));
                 TerminalLoopState::Continue(())
@@ -870,10 +863,7 @@ where
                 crate::shortcircuit!(can_write_state(
                     self.command_index,
                     &EntryType::Command(CommandType::SetState),
-                    &self
-                        .invocation_task
-                        .invocation_target
-                        .invocation_target_ty(),
+                    &invocation_target.invocation_target_ty(),
                 ));
                 self.handle_new_command(mh, RawCommand::new(CommandType::SetState, cmd));
                 TerminalLoopState::Continue(())
@@ -882,10 +872,7 @@ where
                 crate::shortcircuit!(can_read_state(
                     self.command_index,
                     &EntryType::Command(CommandType::GetLazyState),
-                    &self
-                        .invocation_task
-                        .invocation_target
-                        .invocation_target_ty(),
+                    &invocation_target.invocation_target_ty(),
                 ));
                 self.handle_new_command(mh, RawCommand::new(CommandType::GetLazyState, cmd));
                 TerminalLoopState::Continue(())

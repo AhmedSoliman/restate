@@ -78,6 +78,8 @@ use crate::status_store::InvocationStatusStore;
 pub use input_command::ChannelStatusReader;
 pub use input_command::InvokerHandle;
 
+use self::input_command::RunCommand;
+
 pub type TokenBucket<C = gardal::TokioClock> =
     gardal::TokenBucket<gardal::PaddedAtomicSharedStorage, C>;
 
@@ -97,8 +99,8 @@ trait InvocationTaskRunner<SR> {
         options: &InvokerOptions,
         partition: PartitionLeaderEpoch,
         invocation_id: InvocationId,
-        invocation_epoch: InvocationEpoch,
-        invocation_target: InvocationTarget,
+        // invocation_epoch: InvocationEpoch,
+        // invocation_target: InvocationTarget,
         retry_count_since_last_stored_entry: u32,
         storage_reader: SR,
         invoker_tx: mpsc::UnboundedSender<InvocationTaskOutput>,
@@ -126,8 +128,8 @@ where
         opts: &InvokerOptions,
         partition: PartitionLeaderEpoch,
         invocation_id: InvocationId,
-        invocation_epoch: InvocationEpoch,
-        invocation_target: InvocationTarget,
+        // invocation_epoch: InvocationEpoch,
+        // invocation_target: InvocationTarget,
         retry_count_since_last_stored_entry: u32,
         storage_reader: IR,
         invoker_tx: mpsc::UnboundedSender<InvocationTaskOutput>,
@@ -143,8 +145,8 @@ where
                     self.client.clone(),
                     partition,
                     invocation_id,
-                    invocation_epoch,
-                    invocation_target,
+                    // invocation_epoch,
+                    // invocation_target,
                     opts.inactivity_timeout.into(),
                     opts.abort_timeout.into(),
                     opts.disable_eager_state,
@@ -443,6 +445,9 @@ where
                         counter!(INVOKER_ENQUEUE, "partition_id" => invoke_command.partition.0.to_string()).increment(1);
                         segmented_input_queue.inner_pin_mut().enqueue(invoke_command).await;
                     },
+                    InputCommand::Run(run_command) => {
+                        self.handle_run(options, run_command);
+                    },
                     // --- Other commands (they don't go through the segment queue)
                     InputCommand::RegisterPartition { partition, partition_key_range, storage_reader, sender, } => {
                         self.handle_register_partition(partition, partition_key_range,
@@ -589,6 +594,56 @@ where
         );
     }
 
+    // #[instrument(
+    //     level = "trace",
+    //     skip_all,
+    //     fields(
+    //         rpc.service = %invocation_target.service_name(),
+    //         rpc.method = %invocation_target.handler_name(),
+    //         restate.invocation.id = %invocation_id,
+    //         restate.invocation.epoch = %invocation_epoch,
+    //         restate.invocation.target = %invocation_target,
+    //         restate.invoker.partition_leader_epoch = ?partition,
+    //     )
+    // )]
+    fn handle_run(&mut self, options: &InvokerOptions, command: RunCommand) {
+        let partition = (command.partition_id, command.leader_epoch);
+        if !self
+            .invocation_state_machine_manager
+            .has_partition(partition)
+        {
+            trace!(
+                "No registered partition {partition:?} was found for the invocation {}",
+                command.invocation_id
+            );
+            return;
+        }
+
+        let (retry_iter, on_max_attempts) = self
+            .schemas
+            .live_load()
+            .resolve_invocation_retry_policy(None, command.service_name, command.handler_name);
+
+        let storage_reader = self
+            .invocation_state_machine_manager
+            .partition_storage_reader(partition)
+            .expect("partition is registered");
+        self.quota.reserve_slot();
+        self.start_invocation_task(
+            options,
+            partition,
+            storage_reader.clone(),
+            command.invocation_id,
+            InvokeInputJournal::NoCachedJournal,
+            InvocationStateMachine::create(
+                // invocation_target,
+                // invocation_epoch,
+                retry_iter,
+                on_max_attempts,
+            ),
+        )
+    }
+
     #[instrument(
         level = "trace",
         skip_all,
@@ -663,8 +718,8 @@ where
                 invocation_id,
                 journal,
                 InvocationStateMachine::create(
-                    invocation_target,
-                    invocation_epoch,
+                    // invocation_target,
+                    // invocation_epoch,
                     retry_iter,
                     on_max_attempts,
                 ),
@@ -746,7 +801,7 @@ where
             invocation_epoch,
             |_, ism| {
                 trace!(
-                    restate.invocation.target = %ism.invocation_target,
+                    // restate.invocation.target = %ism.invocation_target,
                     "Pinned deployment '{:?}'. Invocation state: {:?}",
                     pinned_deployment,
                     ism.invocation_state_debug()
@@ -759,10 +814,10 @@ where
                     pinned_deployment.service_protocol_version,
                 );
 
-                ism.update_retry_policy_if_needed(
-                    pinned_deployment.deployment_id,
-                    self.schemas.live_load(),
-                );
+                // ism.update_retry_policy_if_needed(
+                //     pinned_deployment.deployment_id,
+                //     self.schemas.live_load(),
+                // );
 
                 ism.notify_pinned_deployment(pinned_deployment, has_changed);
             },
@@ -791,7 +846,7 @@ where
             invocation_epoch,
             |_, ism| {
                 trace!(
-                    restate.invocation.target = %ism.invocation_target,
+                    // restate.invocation.target = %ism.invocation_target,
                     "x-restate-server header {}. Invocation state: {:?}",
                     x_restate_server_header,
                     ism.invocation_state_debug()
@@ -831,11 +886,11 @@ where
             .resolve_invocation_with_epoch(partition, &invocation_id, invocation_epoch)
         {
             ism.notify_new_command(entry_index, requires_ack);
-            trace!(
-                restate.invocation.target = %ism.invocation_target,
-                "Received a new entry. Invocation state: {:?}",
-                ism.invocation_state_debug()
-            );
+            // trace!(
+            //     restate.invocation.target = %ism.invocation_target,
+            //     "Received a new entry. Invocation state: {:?}",
+            //     ism.invocation_state_debug()
+            // );
             self.status_store
                 .on_progress_made(&partition, &invocation_id);
             if let Some(pinned_deployment) = ism.pinned_deployment_to_notify() {
@@ -883,11 +938,11 @@ where
             .resolve_invocation_with_epoch(partition, &invocation_id, invocation_epoch)
         {
             ism.notify_new_notification_proposal(notification.id());
-            trace!(
-                restate.invocation.target = %ism.invocation_target,
-                "Received a new notification. Invocation state: {:?}",
-                ism.invocation_state_debug()
-            );
+            // trace!(
+            //     restate.invocation.target = %ism.invocation_target,
+            //     "Received a new notification. Invocation state: {:?}",
+            //     ism.invocation_state_debug()
+            // );
             self.status_store
                 .on_progress_made(&partition, &invocation_id);
             if let Some(pinned_deployment) = ism.pinned_deployment_to_notify() {
@@ -937,11 +992,11 @@ where
             .resolve_invocation_with_epoch(partition, &invocation_id, invocation_epoch)
         {
             ism.notify_new_command(command_index, requires_ack);
-            trace!(
-                restate.invocation.target = %ism.invocation_target,
-                "Received a new command. Invocation state: {:?}",
-                ism.invocation_state_debug()
-            );
+            // trace!(
+            //     restate.invocation.target = %ism.invocation_target,
+            //     "Received a new command. Invocation state: {:?}",
+            //     ism.invocation_state_debug()
+            // );
             self.status_store
                 .on_progress_made(&partition, &invocation_id);
             if let Some(pinned_deployment) = ism.pinned_deployment_to_notify() {
@@ -986,7 +1041,7 @@ where
             0,
             |_, ism| {
                 trace!(
-                    restate.invocation.target = %ism.invocation_target,
+                    // restate.invocation.target = %ism.invocation_target,
                     restate.journal.index = completion.entry_index,
                     "Notifying completion"
                 );
@@ -1014,7 +1069,7 @@ where
     ) {
         self.handle_retry_event(options, partition, invocation_id, invocation_epoch, |ism| {
             trace!(
-                restate.invocation.target = %ism.invocation_target,
+                // restate.invocation.target = %ism.invocation_target,
                 restate.journal.ty = %notification.ty(),
                 "Sending entry"
             );
@@ -1045,8 +1100,9 @@ where
             debug_assert_eq!(invocation_epoch, ism.invocation_epoch);
             counter!(INVOKER_INVOCATION_TASKS, "status" => TASK_OP_COMPLETED, "partition_id" => ID_LOOKUP.get(partition.0)).increment(1);
             trace!(
-                restate.invocation.target = %ism.invocation_target,
-                "Invocation task closed correctly");
+                // restate.invocation.target = %ism.invocation_target,
+                "Invocation task closed correctly"
+            );
             self.quota.unreserve_slot();
             self.status_store.on_end(&partition, &invocation_id);
             let _ = sender
@@ -1090,7 +1146,7 @@ where
             if ism.requested_pause {
                 // We should send pause instead
                 trace!(
-                    restate.invocation.target = %ism.invocation_target,
+                    // restate.invocation.target = %ism.invocation_target,
                     "Pausing invocation after suspension"
                 );
 
@@ -1107,7 +1163,7 @@ where
                     .await;
             } else {
                 trace!(
-                    restate.invocation.target = %ism.invocation_target,
+                    // restate.invocation.target = %ism.invocation_target,
                     "Suspending invocation"
                 );
 
@@ -1156,7 +1212,7 @@ where
             if ism.requested_pause {
                 // We should send pause instead
                 trace!(
-                    restate.invocation.target = %ism.invocation_target,
+                    // restate.invocation.target = %ism.invocation_target,
                     "Pausing invocation after suspension"
                 );
 
@@ -1173,7 +1229,7 @@ where
                     .await;
             } else {
                 trace!(
-                    restate.invocation.target = %ism.invocation_target,
+                    // restate.invocation.target = %ism.invocation_target,
                     "Suspending invocation"
                 );
 
@@ -1243,7 +1299,7 @@ where
         {
             // We abort only if the requested abort invocation epoch is same.
             trace!(
-                restate.invocation.target = %ism.invocation_target,
+                // restate.invocation.target = %ism.invocation_target,
                 "Aborting invocation"
             );
             ism.abort();
@@ -1337,7 +1393,7 @@ where
             for (fid, mut ism) in invocation_state_machines.into_iter() {
                 trace!(
                     restate.invocation.id = %fid,
-                    restate.invocation.target = %ism.invocation_target,
+                    // restate.invocation.target = %ism.invocation_target,
                     "Aborting invocation"
                 );
                 ism.abort();
@@ -1387,7 +1443,7 @@ where
                     warn_it!(
                         error,
                         restate.invocation.id = %invocation_id,
-                        restate.invocation.target = %ism.invocation_target,
+                        // restate.invocation.target = %ism.invocation_target,
                         restate.invocation.error.stacktrace = %error_stacktrace,
                         restate.deployment.id = %attempt_deployment_id,
                         "Invocation error, retrying in {}.",
@@ -1396,7 +1452,7 @@ where
                     warn_it!(
                         error,
                         restate.invocation.id = %invocation_id,
-                        restate.invocation.target = %ism.invocation_target,
+                        // restate.invocation.target = %ism.invocation_target,
                         restate.deployment.id = %attempt_deployment_id,
                         "Invocation error, retrying in {}.",
                         next_retry_timer_duration.friendly());
@@ -1477,7 +1533,7 @@ where
                 warn_it!(
                     error,
                     restate.invocation.id = %invocation_id,
-                    restate.invocation.target = %ism.invocation_target,
+                    // restate.invocation.target = %ism.invocation_target,
                     restate.deployment.id = %attempt_deployment_id,
                     "Error when executing the invocation, pausing the invocation.");
                 self.quota.unreserve_slot();
@@ -1540,7 +1596,7 @@ where
                 warn_it!(
                     error,
                     restate.invocation.id = %invocation_id,
-                    restate.invocation.target = %ism.invocation_target,
+                    // restate.invocation.target = %ism.invocation_target,
                     restate.deployment.id = %attempt_deployment_id,
                     "Error when executing the invocation, not going to retry.");
                 self.quota.unreserve_slot();
@@ -1575,8 +1631,8 @@ where
             options,
             partition,
             invocation_id,
-            ism.invocation_epoch,
-            ism.invocation_target.clone(),
+            // ism.invocation_epoch,
+            // ism.invocation_target.clone(),
             ism.start_message_retry_count_since_last_stored_command,
             storage_reader,
             self.invocation_tasks_tx.clone(),
@@ -1589,7 +1645,7 @@ where
         self.status_store.on_start(partition, invocation_id);
         ism.start(abort_handle, completions_tx);
         trace!(
-            restate.invocation.target = %ism.invocation_target,
+            // restate.invocation.target = %ism.invocation_target,
             "Invocation task started state. Invocation state: {:?}",
             ism.invocation_state_debug()
         );
@@ -1615,8 +1671,9 @@ where
             f(&mut ism);
             if ism.is_ready_to_retry() {
                 trace!(
-                    restate.invocation.target = %ism.invocation_target,
-                    "Going to retry now");
+                    // restate.invocation.target = %ism.invocation_target,
+                    "Going to retry now"
+                );
                 let storage_reader = storage_reader.clone();
                 self.start_invocation_task(
                     options,
@@ -1628,7 +1685,7 @@ where
                 );
             } else {
                 trace!(
-                    restate.invocation.target = %ism.invocation_target,
+                    // restate.invocation.target = %ism.invocation_target,
                     "Not going to retry. Invocation state: {:?}",
                     ism.invocation_state_debug()
                 );

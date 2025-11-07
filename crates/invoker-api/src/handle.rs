@@ -13,8 +13,9 @@ use std::ops::RangeInclusive;
 use tokio::sync::mpsc;
 
 use restate_errors::NotRunningError;
-use restate_types::identifiers::PartitionKey;
+use restate_types::SharedString;
 use restate_types::identifiers::{InvocationId, PartitionLeaderEpoch};
+use restate_types::identifiers::{LeaderEpoch, PartitionId, PartitionKey};
 use restate_types::invocation::{InvocationEpoch, InvocationTarget};
 use restate_types::journal::Completion;
 use restate_types::journal_v2::CommandIndex;
@@ -39,6 +40,15 @@ pub trait InvokerHandle<SR> {
         invocation_epoch: InvocationEpoch,
         invocation_target: InvocationTarget,
         journal: InvokeInputJournal,
+    ) -> Result<(), NotRunningError>;
+
+    fn run(
+        &mut self,
+        partition_id: PartitionId,
+        leader_epoch: LeaderEpoch,
+        invocation_id: InvocationId,
+        service_name: SharedString,
+        handler_name: SharedString,
     ) -> Result<(), NotRunningError>;
 
     fn notify_completion(

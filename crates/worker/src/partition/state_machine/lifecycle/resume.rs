@@ -27,6 +27,37 @@ impl<'e, 'ctx: 'e, 's: 'ctx, S> CommandHandler<&'ctx mut StateMachineApplyContex
         let Some(metadata) = self.invocation_status.get_invocation_metadata_mut() else {
             return Ok(());
         };
+        // Assignments work?
+        //
+        // The issue here is if both are mutating the vqueues view in memory. We will have
+        // mismatching view because the scheduler might take decision and apply the change over
+        // VQueue meta in a different order than the state machine.
+        //
+        // Example:
+        // - Scheduler has vqueue meta.
+        // - Scheduler chooses queue A. picked and assigns concurrency tokens for invocation A.
+        // - We remove invocation (advance) and we update vqueue meta.
+        // - We update vqueue by applying a Run() action. The run action will measure different
+        // latency, but perhaps that's kind of okay (it can match if we send the timestamp along
+        // the message and didn't rely on bifrost's timestamp)
+        // - let's say that the scheduler is the only entity that transition items to "run".
+        // - state machine on replaying the run action, will send the merge operation to its own
+        // key (no read needed).
+        // - Admission tests vqueue meta which is shared with scheduler. Let's say that scheduler
+        // didn't know that an item has ended yet, although it can happen if invoker effects go
+        // through it.
+        //
+        // apply -> [VQUEUE CACHE] <- invoker
+        // [RSM] -> [Scheduler] -> [Invoker]
+        // if we allow the vqueue cache to be mutated by the invoker/scheduler, we _must_ throw it
+        // away if we switch to follower. (that's okay)
+        //
+        // Order of operations from invoker can be different from what the RSM is observing.
+        // end will impact me.
+        //
+        // Run is the only thing I need to ignore from RSM. unless we are replying which shouldn't
+        // happen at all. We will first send all in-flight runs to invoker on start. Then we'll be
+        // in real-time
         let current_invocation_epoch = metadata.current_invocation_epoch;
 
         debug_if_leader!(

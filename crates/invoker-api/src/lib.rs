@@ -28,6 +28,7 @@ pub mod test_util {
     };
     use bytes::Bytes;
     use restate_errors::NotRunningError;
+    use restate_storage_api::invocation_status_table::InvocationStatus;
     use restate_types::identifiers::{
         EntryIndex, InvocationId, PartitionKey, PartitionLeaderEpoch, ServiceId,
     };
@@ -64,6 +65,7 @@ pub mod test_util {
         async fn read_journal(
             &mut self,
             _fid: &InvocationId,
+            _status: &InvocationStatus,
         ) -> Result<Option<(JournalMetadata, Self::JournalStream)>, Self::Error> {
             Ok(Some((
                 JournalMetadata::new(
@@ -83,6 +85,13 @@ pub mod test_util {
             _service_id: &ServiceId,
         ) -> Result<EagerState<Self::StateIter>, Self::Error> {
             Ok(EagerState::new_complete(empty()))
+        }
+
+        async fn get_invocation_status(
+            &mut self,
+            invocation_id: &InvocationId,
+        ) -> Result<InvocationStatus> {
+            todo!()
         }
     }
 
